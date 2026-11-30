@@ -1,13 +1,8 @@
-"""Pair comparisons.
-
-A comparison declares three things: the column and spec it reads (``column``, ``spec()``),
-the names and monotone signs of the columns it adds to the pair matrix, and ``compute``,
-which works on whole arrays of pairs ``(i, j)`` at once.
-"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -16,7 +11,6 @@ from er_pipe.data import Dataset, Numeric, Text, Categorical, Prefix, Email
 #------------------------------------------------
 #Helpers
 # - exact equal
-# - 
 #------------------------------------------------
 
 def codes_equal(ds: Dataset, column: str, spec: Categorical, i: np.ndarray, j: np.ndarray) -> np.ndarray:
@@ -76,7 +70,7 @@ class ExactMatch:
     column: str
     monotone: int = 1
     encoding: Categorical | Text = Categorical()
-
+    
     def spec(self):
         return self.encoding
 
@@ -160,6 +154,47 @@ class EmailMatch:
 # - TODO: levenshtein, jaro-winker, jaccard don ngrams overlaps, and cosine on n-gram counts other?
 # - all comparisons must have a spec, name, sign and compute method
 #------------------------------------------------
+
+@dataclass(frozen=True)
+class CosineSimilarity:
+
+    column: str
+    ngrams: tuple[int, int]
+    char_or_word_ngrams: Literal["char", "word"] = "char"
+    monotone: int = 1
+
+    def __post_init__(self) -> None:
+        if self.monotone not in (-1, 0, 1):
+            raise ValueError(f"monotone must be -1, 0 or 1, got {self.monotone}")
+
+    def spec(self) -> Text:
+        return Text(ngrams = self.ngrams, char_or_word_ngrams = self.char_or_word_ngrams)
+
+    def name(self) -> str:
+        return f"{self.column}_cosine_simil"
+
+    def sign(self) -> int:
+        return self.monotone
+
+    def compute(self, ds: Dataset, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+        col = ds.get(self.column, self.spec())
+        if col.counts.shape[0] == 0:
+            return np.full(len(i), np.nan, dtype=np.float64)
+
+        ci, cj = col.codes[i], col.codes[j]
+        missing = (ci < 0) | (cj < 0)
+
+        ci_safe = np.where(missing, 0, ci)
+        cj_safe = np.where(missing, 0, cj)
+
+        dots = np.asarray(col.counts[ci_safe].multiply(col.counts[cj_safe]).sum(axis=1)).ravel()
+        norms = np.asarray(col.norms).ravel()
+        denom = norms[ci_safe] * norms[cj_safe]
+
+        out = np.full(len(i), np.nan, dtype=np.float64)
+        ok = ~missing & (denom > 0)
+        out[ok] = dots[ok] / denom[ok]
+        return out
 
 
 def featurize(ds: Dataset, comparisons: list, i: np.ndarray, j: np.ndarray) -> tuple[np.ndarray, list[str], list[int]]:

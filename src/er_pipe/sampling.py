@@ -35,6 +35,10 @@ def split_groups(ds, *, fractions: list, seed: int = 123) -> tuple[np.ndarray, n
     test_idx = np.flatnonzero(record_split == 2)
     return train_idx, val_idx, test_idx
 
+def sample_training_pairs():
+    ...
+
+    #need to implement a sampler like s2and for training data. set a limit on the max pairs we can have in a test/val/train set
 
 
 

@@ -29,8 +29,10 @@ def normalize_text(text: str) -> str:
     norm_text = re.sub(r"\s+", " ", norm_text).strip()
 
     return norm_text
-
     
+#build a normalizer that normalizes exactly like s2and (for comparison purposes)
+#TODO
+
 @dataclass(frozen=True)
 class Prefix:
     """Compare only first n chars in a string"""
@@ -148,6 +150,10 @@ class TextColumn:
 class DateColumn:
    ...
 
+@dataclass(frozen=True, eq=False)
+class EmbeddingColumn:
+   ...
+
 #------------------------------------------------
 #Specs
 # - One for each column type. These determine how we encode the data. Can pass in parameters to change how the data is being encoded
@@ -227,7 +233,8 @@ class Dataset:
     @classmethod
     def from_frame(cls, df: pd.Dataframe, *, id_col: str, encodings: Iterable[tuple[str, Any]], label_col: str | None = None) -> Dataset:
         encodings = list[tuple[str, Any]](dict.fromkeys(encodings))
-        needed = [id_col, *(name for name, _ in encodings)] + ([label_col] if label_col else [])
+        needed = [id_col, *(name for name, _ in 
+        encodings)] + ([label_col] if label_col else [])
         missing = [c for c in dict.fromkeys(needed) if c not in df.columns]
 
         if missing:
