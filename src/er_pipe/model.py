@@ -8,6 +8,7 @@
 
 
 
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,33 +20,56 @@ import numpy as np
 from hyperopt import Trials, fmin, hp, space_eval, tpe
 from hyperopt.pyll import scope
 from sklearn.base import clone
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+from er_pipe.pairwise import PairFeatures
 
 @dataclass
 class Model:
     estimator: Any | None = None
     search_space: dict[str, Any] | None = None
-    monotone_constraints: str | None = None
+    monotone_constraints: list[int] | None = None
     n_estimators: int = 3000
     n_iter: int = 50
-    n_jobs: int = 0 #feel like i should set default here to 0
+    n_jobs: int = -1 #feel like i should set default here to -1
     tree_learner: str="serial" #s2and is data, but I don't have distributed machines access
     random_state: int= 42
+    early_stopping_rounds: int = 100
 
-    if estimator is None:
-        estimator = lgb.LGBMClassifier(
-            objective="binary",
-            metric="average_precision ",  #s2and does auc, average precision seems better since positives >> negatives? try both
-            n_jobs=n_jobs,
-            verbose=1, #TODO: should be -1, but I want to see the logs rn
-            tree_learner=tree_learner,
-            random_state=random_state,
-        )
-    else:
-        estimator = clone(estimator)
+    
+    best_params: dict | None = None
+    hyperopt_trials_store: Trials | dict[Any, Any] | None = None
+    classifier: Any | None = None
+
+    def __post_init__(self) -> None:
+        if self.estimator is None:
+            self.estimator = lgb.LGBMClassifier(
+                objective="binary",
+                metric="average_precision",  #s2and does auc and samples equally from positives and negatives. Or could use average precision and stratify between block instead? Try both
+                n_estimators=self.n_estimators,
+                n_jobs=self.n_jobs,
+                verbose=1, #TODO: should be -1, but I want to see the logs rn
+                tree_learner=self.tree_learner,
+                random_state=self.random_state,
+            )
+        else:
+            estimator = clone(estimator)
+
+        if self.monotone_constraints is not None:
+            self.estimator.set_params(
+                monotone_constraints=self.monotone_constraints,
+                monotone_constraints_method="advanced"
+            )
+
+        if self.search_space is None:
+            self.search_space = {
+                
+            }
+
 
     #s2and's search space. Need to figure out what to take away for mien
     if search_space is None:
-        search_space = {
+         search_space = {
             "learning_rate": hp.loguniform("learning_rate", -7, -1), #prob too large, will try a smaller range, removing n_estimators from space and eaerly stopping with validation set
             "num_leaves": scope.int(hp.qloguniform("num_leaves", 2, 7, 1)),
 
@@ -64,13 +88,8 @@ class Model:
             
             # "max_depth": scope.int(hp.quniform("max_depth", 1, 100, 1)), #dont think I need max depth when max # leaves already exists
             # "min_split_gain": hp.uniform("min_split_gain", 0, 2), #idk too much regularization
+       
         }
-    else:
-        search_space = search_space
-
-    best_params: dict | None = None
-    hyperopt_trials_store: Trials | dict[Any, Any] | None = None
-    classifier: Any | None = None
 
     def fit(
         self,
@@ -80,41 +99,46 @@ class Model:
         y_val: np.ndarray[Any, Any] | None | Any,
     ) -> Trials | dict[Any, Any]:
 
-    if len(search_space) > 0:
+        space = dict(self.search_space or {})
 
-        def obj(params):
-            params = {k: (v) for k, v in params.items()}
-            estimator.set_params(**params)
-            estimator.fit(X_train, y_train)
-            y_pred_proba = self.estimator.predict_proba(X_val)[:, 1]
-            return -roc_auc_score(y_val, y_pred_proba)
+        if self.monotone_constraints is not None and space:
+            space["monotone_penalty"] = hp.uniform("monotone_penalty", 0, 5)
 
-        self.hyperopt_trials_store = Trials()
-        _ = fmin(
-            fn=obj,
-            space=self.search_space,
-            algo=tpe.suggest,
-            max_evals=self.n_iter,
-            trials=self.hyperopt_trials_store,
-            rstate=np.random.default_rng(self.random_state),
-        )
-        assert isinstance(self.hyperopt_trials_store, Trials)
-        best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
-        self.best_params = {k: intify(v) for k, v in best_params.items()}
-        self.estimator.set_params(**self.best_params)
-    else:
-        self.best_params = {}
-        self.hyperopt_trials_store = {}
+        if len(space) > 0:
 
-    # refitting but only on training data so as not to leak anything
-    self.classifier = self.estimator.fit(X_train, y_train)
+            def obj(params: dict[str, Any]) -> float:
+                self.estimator.set_params(**params)
+                self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)]),
+                y_pred_proba = self.estimator.predict_proba(X_val)[:, 1]
+                return -average_precision_score(y_val, y_pred_proba)
 
-    assert self.hyperopt_trials_store is not None
-    return self.hyperopt_trials_store
+            self.hyperopt_trials_store = Trials()
+            fmin(
+                fn=obj,
+                space=self.space,
+                algo=tpe.suggest,
+                max_evals=self.n_iter,
+                trials=self.hyperopt_trials_store,
+                rstate=np.random.default_rng(self.random_state),
+            )
+            assert isinstance(self.hyperopt_trials_store, Trials)
+            self.best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
+            self.estimator.set_params(**self.best_params)
+        else:
+            self.best_params = {}
+            self.hyperopt_trials_store = {}
+
+        # refitting but only on training data so as not to leak anything
+        self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)]),
+        self.classifier = self.estimator
+        assert self.hyperopt_trials_store is not None
+        return self.hyperopt_trials_store
 
 
+def fit_model(train: PairFeatures, val: PairFeatures, **kwargs: Any) -> Model:
+    model = Model(monoton_constraints=list(train.signs), **kwargs)
+    model.fit(train.X, train.y, val.X, val.y)
+    return model
 
-
-
-# def fit_model(train: PairFeatures, val: PairFeatures) -> Model   # signs become monotone constraints
-# def predict(model, pf: PairFeatures) -> np.ndarray 
+def predict(model: Model, pf: PairFeatures) -> np.ndarray:
+    return model.predict_proba(pf.X)[:,1]
