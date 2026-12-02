@@ -7,8 +7,6 @@
 # The basic idea is to sort the categories according to the training objective at each split. More specifically, LightGBM sorts the histogram (for a categorical feature) according to its accumulated values (sum_gradient / sum_hessian) and then finds the best split on the sorted histogram.
 
 
-
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -53,7 +51,7 @@ class Model:
                 random_state=self.random_state,
             )
         else:
-            estimator = clone(estimator)
+            self.estimator = clone(self.estimator)
 
         if self.monotone_constraints is not None:
             self.estimator.set_params(
@@ -61,35 +59,29 @@ class Model:
                 monotone_constraints_method="advanced"
             )
 
+        #s2and's search space. Need to figure out what to take away for mien
         if self.search_space is None:
             self.search_space = {
+                "learning_rate": hp.loguniform("learning_rate", -7, -1), #prob too large, will try a smaller range, removing n_estimators from space and eaerly stopping with validation set
+                "num_leaves": scope.int(hp.qloguniform("num_leaves", 2, 7, 1)),
+
+                # #column and pair sampling to reduce overfitting (will start without just to test model works)
+                # "subsample": hp.uniform("subsample", 0.6, 1),        # Caps below 1.0 to enforce regularization
+                # "subsample_freq": hp.choice("subsample_freq", [1, 3, 5]),
+                # "colsample_bytree": hp.uniform("colsample_bytree", 0.6, 1),
                 
+                #leaf control - need to adjust to my training_size. Bot sure yet.
+                "min_child_samples": scope.int(hp.qloguniform("min_child_samples", 2, 9, 1)),
+                "min_child_weight": hp.loguniform("min_child_weight", -16, 4),
+
+                #regularization
+                "reg_alpha": hp.loguniform("reg_alpha", -8, 2),
+                "reg_lambda": hp.loguniform("reg_lambda", -8, 2),
+                
+                # "max_depth": scope.int(hp.quniform("max_depth", 1, 100, 1)), #dont think I need max depth when max # leaves already exists
+                # "min_split_gain": hp.uniform("min_split_gain", 0, 2), #idk too much regularization
+        
             }
-
-
-    #s2and's search space. Need to figure out what to take away for mien
-    if search_space is None:
-         search_space = {
-            "learning_rate": hp.loguniform("learning_rate", -7, -1), #prob too large, will try a smaller range, removing n_estimators from space and eaerly stopping with validation set
-            "num_leaves": scope.int(hp.qloguniform("num_leaves", 2, 7, 1)),
-
-            # #column and pair sampling to reduce overfitting (will start without just to test model works)
-            # "subsample": hp.uniform("subsample", 0.6, 1),        # Caps below 1.0 to enforce regularization
-            # "subsample_freq": hp.choice("subsample_freq", [1, 3, 5]),
-            # "colsample_bytree": hp.uniform("colsample_bytree", 0.6, 1),
-            
-            #leaf control - need to adjust to my training_size. Bot sure yet.
-            "min_child_samples": scope.int(hp.qloguniform("min_child_samples", 3, 9, 1)),
-            "min_child_weight": hp.loguniform("min_child_weight", -16, 5),
-
-            #regularization
-            "reg_alpha": hp.loguniform("reg_alpha", -8, 2),
-            "reg_lambda": hp.loguniform("reg_lambda", -8, 2),
-            
-            # "max_depth": scope.int(hp.quniform("max_depth", 1, 100, 1)), #dont think I need max depth when max # leaves already exists
-            # "min_split_gain": hp.uniform("min_split_gain", 0, 2), #idk too much regularization
-       
-        }
 
     def fit(
         self,
@@ -108,35 +100,39 @@ class Model:
 
             def obj(params: dict[str, Any]) -> float:
                 self.estimator.set_params(**params)
-                self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)]),
+                self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)])
                 y_pred_proba = self.estimator.predict_proba(X_val)[:, 1]
                 return -average_precision_score(y_val, y_pred_proba)
 
             self.hyperopt_trials_store = Trials()
             fmin(
                 fn=obj,
-                space=self.space,
+                space=space,
                 algo=tpe.suggest,
                 max_evals=self.n_iter,
                 trials=self.hyperopt_trials_store,
                 rstate=np.random.default_rng(self.random_state),
             )
             assert isinstance(self.hyperopt_trials_store, Trials)
-            self.best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
+            self.best_params = space_eval(space, self.hyperopt_trials_store.argmin)
             self.estimator.set_params(**self.best_params)
         else:
             self.best_params = {}
             self.hyperopt_trials_store = {}
 
         # refitting but only on training data so as not to leak anything
-        self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)]),
+        self.estimator.fit(X_train, y_train, eval_set=[(X_val, y_val)], callbacks=[lgb.early_stopping(self.early_stopping_rounds, verbose=False)])
         self.classifier = self.estimator
         assert self.hyperopt_trials_store is not None
         return self.hyperopt_trials_store
 
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        assert self.classifier is not None, "call fit first"
+        return self.classifier.predict_proba(X)
+
 
 def fit_model(train: PairFeatures, val: PairFeatures, **kwargs: Any) -> Model:
-    model = Model(monoton_constraints=list(train.signs), **kwargs)
+    model = Model(monotone_constraints=list(train.signs), **kwargs)
     model.fit(train.X, train.y, val.X, val.y)
     return model
 

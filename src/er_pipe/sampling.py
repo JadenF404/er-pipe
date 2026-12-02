@@ -1,6 +1,8 @@
 import numpy as np
 
 def split_groups(ds, *, fractions: list, seed: int = 123) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Splits all data into train/val/test groups - NO SAMPLING"""
+
 
     if len(fractions) != 3 or min(fractions) < 0:
         raise ValueError("Must provide 3 non-neg fractions for split groups")
